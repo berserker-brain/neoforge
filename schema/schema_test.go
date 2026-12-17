@@ -296,3 +296,50 @@ func keys(m map[string]string) []string {
 	}
 	return out
 }
+
+type relWithNodeObject struct{}
+
+func (relWithNodeObject) GetRelType() string { return "KNOWS" }
+func (relWithNodeObject) SchemaObjects() []Object {
+	return []Object{UniqueConstraint("", "since")} // wrong: should be RelUniqueConstraint
+}
+
+func TestWalkFlagsNodeObjectOnRelationshipModel(t *testing.T) {
+	objs, errs := Walk([]any{relWithNodeObject{}})
+	if len(objs) != 0 {
+		t.Fatalf("mismatched object must not be applied, got %v", objs)
+	}
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "use the Rel* constructors") {
+		t.Fatalf("want a Rel* constructor hint, got %v", errs)
+	}
+}
+
+type ptrReceiverModel struct{}
+
+func (*ptrReceiverModel) GetLabel() string { return "Ptr" }
+
+func TestWalkHintsAtPointerReceiver(t *testing.T) {
+	_, errs := Walk([]any{ptrReceiverModel{}})
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "pass &ptrReceiverModel{} instead of ptrReceiverModel{}") {
+		t.Fatalf("want pointer-receiver hint, got %v", errs)
+	}
+	if _, errs := Walk([]any{&ptrReceiverModel{}}); len(errs) != 0 {
+		t.Fatalf("pointer should be accepted, got %v", errs)
+	}
+}
+
+type badDirectiveModel struct {
+	ID string `json:"id" neo:"uniq"`
+}
+
+func (badDirectiveModel) GetLabel() string { return "Bad" }
+
+func TestWalkListsValidDirectives(t *testing.T) {
+	_, errs := Walk([]any{badDirectiveModel{}})
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "valid directives are unique, key") {
+		t.Fatalf("want valid-directive list, got %v", errs)
+	}
+	if !strings.HasPrefix(errs[0].Error(), "neoforge/schema: ") {
+		t.Fatalf("want neoforge/schema prefix, got %q", errs[0])
+	}
+}

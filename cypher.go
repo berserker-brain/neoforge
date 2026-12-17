@@ -3,7 +3,9 @@ package neoforge
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
+	"sort"
 	"strings"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
@@ -11,7 +13,7 @@ import (
 
 // ErrNoRecords is returned by ParseResult when a query yields no records and
 // CypherQuery.EmptyOk is false. Compare against it with errors.Is.
-var ErrNoRecords = errors.New("no records found. Set CypherQuery.EmptyOk to true if results can be empty")
+var ErrNoRecords = errors.New("neoforge: no records found; set CypherQuery.EmptyOk to true if an empty result is valid")
 
 type CypherQuery struct {
 	Query  string
@@ -24,7 +26,9 @@ type CypherQuery struct {
 	//if true, it will return result as an empty slice with no error
 	EmptyOk bool
 	Stats   *Stats
-	Debug   bool
+	// Debug logs the query, columns, result, and any mapping error through
+	// slog at Info level.
+	Debug bool
 }
 
 type CypherTransaction struct {
@@ -33,21 +37,18 @@ type CypherTransaction struct {
 	OnRollback func()
 }
 
+// ParseResult maps result records into cypher.Result. Mapping stops at the
+// first record that fails; records mapped before it stay in Result.
 func (cypher *CypherQuery) ParseResult(result *neo4j.EagerResult) {
 	if cypher.Result == nil {
 		return
 	}
 
-	if cypher.Debug {
-		fmt.Println("--------------------------------")
-		fmt.Println("Neoforge Debug Mode")
-	}
-
 	if len(result.Records) == 0 {
 		if !cypher.EmptyOk {
 			cypher.Error = ErrNoRecords
-			return
 		}
+		cypher.debugLog(result, reflect.Value{}, -1)
 		return
 	}
 
@@ -56,291 +57,279 @@ func (cypher *CypherQuery) ParseResult(result *neo4j.EagerResult) {
 		return
 	}
 
-	// Get the type of the cypher.Result
-	slicePtr := reflect.ValueOf(cypher.Result)
-	slice := slicePtr.Elem()
+	slice := reflect.ValueOf(cypher.Result).Elem()
 	elemType := slice.Type().Elem()
 
-	for _, record := range result.Records {
-		// Get an instance of the cypher.Result
-		elemPtr := reflect.New(elemType)
-		elem := elemPtr.Elem()
-
-		cypher.handleStructElements(elem, elemType, record)
-
+	failedRecord := -1
+	for i, record := range result.Records {
+		elem := reflect.New(elemType).Elem()
+		if err := decodeRecord(elem, record); err != nil {
+			cypher.Error = fmt.Errorf("neoforge: mapping record %d into %s: %w", i, typeName(elemType), err)
+			failedRecord = i
+			break
+		}
 		slice.Set(reflect.Append(slice, elem))
 	}
 
-	if cypher.Debug {
-		cypher.debugPrintResult(result, slice, elemType)
-	}
+	cypher.debugLog(result, slice, failedRecord)
 }
 
 func (cypher *CypherQuery) validateResultStruct() {
 	resVal := reflect.ValueOf(cypher.Result)
-	if resVal.Kind() == reflect.Ptr {
-		resVal = resVal.Elem()
-	}
-
-	if resVal.Kind() != reflect.Slice {
-		cypher.Error = errors.New("error with result struct: result must be a slice of structs. Set CypherQuery.Result to nil if you don't want results")
+	if resVal.Kind() != reflect.Ptr || resVal.IsNil() || resVal.Elem().Kind() != reflect.Slice {
+		cypher.Error = fmt.Errorf("neoforge: CypherQuery.Result must be a pointer to a slice of structs (*[]T), got %T. Set CypherQuery.Result to nil if you don't want results", cypher.Result)
 		return
 	}
 
-	elemType := resVal.Type().Elem()
+	elemType := resVal.Elem().Type().Elem()
 	if elemType.Kind() == reflect.Ptr {
-		elemType = elemType.Elem()
+		suggestion := "use *[]T instead of *[]*T"
+		if elemType.Elem().Name() != "" {
+			suggestion = fmt.Sprintf("use *[]%s instead of *[]%s", elemType.Elem(), elemType)
+		}
+		cypher.Error = fmt.Errorf("neoforge: CypherQuery.Result slice elements must be structs, not pointers; %s", suggestion)
+		return
 	}
 
 	if elemType.Kind() != reflect.Struct {
-		cypher.Error = errors.New("error with result struct: slice elements must be structs")
+		cypher.Error = fmt.Errorf("neoforge: CypherQuery.Result slice elements must be structs with key tags, got %s", elemType)
 	}
 }
 
-func (cypher *CypherQuery) handleStructElements(elem reflect.Value, elemType reflect.Type, record *neo4j.Record) {
-	// Iterate over each of the fields for the instance of the cypher.Result
-	for i := 0; i < elem.NumField(); i++ {
-		field := elem.Field(i)
-		structField := elemType.Field(i)
-
-		key := structField.Tag.Get("key")
-		if key == "" {
-			cypher.Error = errors.New("error with result struct: no key tag found for field: " + structField.Name)
-			return
+// keyTag reads a field's `key` tag and reports whether it allows a missing value.
+// fromMap selects the wording of the error for structs decoded from a Cypher map.
+func keyTag(sf reflect.StructField, parent reflect.Type, fromMap bool) (string, bool, error) {
+	tag := sf.Tag.Get("key")
+	if tag == "" {
+		if fromMap {
+			suggestion := `key:"<map key>"`
+			if name, ok := jsonName(sf); ok {
+				suggestion = fmt.Sprintf("key:%q", name)
+			}
+			return "", false, fmt.Errorf("field %s in %s has no key tag; add %s. Structs decoded from a Cypher map use key tags; json tags are only used for nodes and relationships", sf.Name, typeName(parent), suggestion)
 		}
+		return "", false, fmt.Errorf("field %s has no key tag; add key:\"<column name>\" matching a RETURN column", sf.Name)
+	}
+	name, opts, _ := strings.Cut(tag, ",")
+	return name, strings.Contains(opts, "omitempty"), nil
+}
 
-		cypherIsNullable := false
-		if strings.Contains(key, "omitempty") {
-			cypherIsNullable = true
-			key = strings.Replace(key, ",omitempty", "", 1)
+// typeName names a type for error messages without dumping the full
+// definition of anonymous structs.
+func typeName(t reflect.Type) string {
+	if t.Name() == "" && t.Kind() == reflect.Struct {
+		return "anonymous struct"
+	}
+	return t.String()
+}
+
+func jsonName(sf reflect.StructField) (string, bool) {
+	name, _, _ := strings.Cut(sf.Tag.Get("json"), ",")
+	return name, name != "" && name != "-"
+}
+
+func decodeRecord(elem reflect.Value, record *neo4j.Record) error {
+	t := elem.Type()
+	for i := 0; i < t.NumField(); i++ {
+		sf := t.Field(i)
+		key, nullable, err := keyTag(sf, t, false)
+		if err != nil {
+			return err
 		}
 
 		value, ok := record.Get(key)
-		if !ok && !cypherIsNullable {
-			cypher.Error = errors.New("no value from neo4j found for key: " + key)
-			return
-		}
-
-		if value == nil {
-			continue // if neo4j doesn't have it, just skip it
-		}
-
-		fieldType := field.Type()
-
-		if fieldType.Kind() == reflect.Ptr {
-			// Create a new value of the underlying type
-			underlyingType := fieldType.Elem()
-			newValue := reflect.New(underlyingType)
-
-			// Decode the value into the underlying type
-			cypher.decodeValue(value, newValue.Elem(), structField, key)
-
-			field.Set(newValue)
-			continue
-		}
-
-		// Handle non-pointer types
-		cypher.decodeValue(value, field, structField, key)
-	}
-}
-
-func (cypher *CypherQuery) decodeStruct(value any, field reflect.Value) {
-	if reflect.TypeOf(value).AssignableTo(field.Type()) {
-		field.Set(reflect.ValueOf(value))
-		return // if it is assignable, assume no more parsing is needed
-	}
-
-	if nodeValue, ok := value.(neo4j.Node); ok {
-		//can't use ParseNode because it requires a type at compile time
-		handleCustomNodeTags(field, nodeValue)
-		err := jsonDecoder(nodeValue.Props, field)
-		if err != nil {
-			cypher.Error = err
-			return
-		}
-		return
-	}
-
-	if relValue, ok := value.(neo4j.Relationship); ok {
-		//can't use ParseRelationship because it requires a type at compile time
-		handleCustomRelationshipTags(field, relValue)
-		err := jsonDecoder(relValue.Props, field)
-		if err != nil {
-			cypher.Error = err
-			return
-		}
-		return
-	}
-
-	if mapValue, ok := value.(map[string]any); ok {
-		cypher.decodeMap(mapValue, field)
-		return
-	}
-
-	// if this error is hit, we may need more support for the type
-	cypher.Error = fmt.Errorf("cannot convert %T to struct for field", value)
-}
-
-func (cypher *CypherQuery) decodeSlice(value any, field reflect.Value, structField reflect.StructField, key string) {
-	convertSliceToAny := func(value any) []any {
-		valueReflect := reflect.ValueOf(value)
-		if valueReflect.Kind() != reflect.Slice {
-			cypher.Error = fmt.Errorf("cannot convert %T to []any for field %s and key %s", value, structField.Name, key)
-			return nil
-		}
-
-		valueSlice := make([]any, valueReflect.Len())
-		for i := 0; i < valueReflect.Len(); i++ {
-			valueSlice[i] = valueReflect.Index(i).Interface()
-		}
-		return valueSlice
-	}
-
-	// If the field is a slice of a struct, decode each element
-	fieldType := field.Type()
-	elemType := fieldType.Elem()
-	elemKind := elemType.Kind()
-
-	valueSlice := convertSliceToAny(value)
-	if valueSlice == nil {
-		return
-	}
-
-	// Handle slices of pointers
-	if elemKind == reflect.Ptr {
-		underlyingElemType := elemType.Elem()
-
-		newSlice := reflect.MakeSlice(fieldType, 0, len(valueSlice))
-		for _, v := range valueSlice {
-			// Create a new pointer to the underlying type
-			elemPtr := reflect.New(underlyingElemType)
-
-			// Decode the value into the underlying type
-			if underlyingElemType.Kind() == reflect.Struct {
-				cypher.decodeStruct(v, elemPtr.Elem())
-			} else {
-				// For primitive types, try direct assignment
-				cypher.attemptAssignment(v, elemPtr.Elem(), underlyingElemType.Name(), structField.Name, key)
-			}
-
-			newSlice = reflect.Append(newSlice, elemPtr)
-		}
-		field.Set(newSlice)
-		return
-	}
-
-	if elemKind == reflect.Struct && elemType != reflect.TypeOf(neo4j.Node{}) && elemType != reflect.TypeOf(neo4j.Relationship{}) {
-		newSlice := reflect.MakeSlice(fieldType, 0, len(valueSlice))
-		for _, v := range valueSlice {
-			elemPtr := reflect.New(fieldType.Elem())
-			cypher.decodeStruct(v, elemPtr.Elem())
-			newSlice = reflect.Append(newSlice, elemPtr.Elem())
-		}
-		field.Set(newSlice)
-		return
-	}
-
-	// For slices of primitives or direct types, create a new slice of the correct type
-	// and populate it with the converted values
-	newSlice := reflect.MakeSlice(fieldType, 0, len(valueSlice))
-	for _, v := range valueSlice {
-		elemPtr := reflect.New(elemType)
-		cypher.attemptAssignment(v, elemPtr.Elem(), elemType.Name(), structField.Name, key)
-		newSlice = reflect.Append(newSlice, elemPtr.Elem())
-	}
-	field.Set(newSlice)
-}
-
-func (cypher *CypherQuery) decodeMap(mapValue map[string]any, field reflect.Value) {
-	// Recursively decode each struct field from the map using key
-	fieldType := field.Type()
-	for i := 0; i < field.NumField(); i++ {
-		structField := fieldType.Field(i)
-
-		key := structField.Tag.Get("key")
-		if key == "" {
-			cypher.Error = errors.New("no key tag found for field: " + structField.Name)
-			return
-		}
-
-		cypherIsNullable := false
-		if strings.Contains(key, "omitempty") {
-			cypherIsNullable = true
-			key = strings.Replace(key, ",omitempty", "", 1)
-		}
-
-		f := field.Field(i)
-		v, ok := mapValue[key]
 		if !ok {
-			if !cypherIsNullable {
-				cypher.Error = errors.New("no value from neo4j found for key in map: " + key)
-				return
+			if nullable {
+				continue
 			}
-			continue // allow omitempty keys, leave zero value
+			return missingColumnError(sf.Name, key, record.Keys)
 		}
 
-		if v == nil {
-			continue // if neo4j doesn't have it, just skip it
+		if err := decodeValue(value, elem.Field(i)); err != nil {
+			return fmt.Errorf("field %s (key %q): %w", sf.Name, key, err)
 		}
-
-		// Handle pointer fields within structs
-		if f.Kind() == reflect.Ptr {
-			underlyingType := f.Type().Elem()
-			newValue := reflect.New(underlyingType)
-
-			cypher.decodeValue(v, newValue.Elem(), structField, key)
-
-			f.Set(newValue)
-			continue
-		}
-
-		cypher.decodeValue(v, f, structField, key)
 	}
+	return nil
 }
 
-func (cypher *CypherQuery) decodeValue(value any, field reflect.Value, structField reflect.StructField, key string) {
-	fieldType := field.Type()
-	switch fieldType.Kind() {
+func missingColumnError(fieldName, key string, columns []string) error {
+	hint := fmt.Sprintf("alias the expression in Cypher (RETURN <expr> AS %s)", key)
+	for _, c := range columns {
+		if strings.HasSuffix(c, "."+key) {
+			hint = fmt.Sprintf("alias the column in Cypher (RETURN %s AS %s)", c, key)
+			break
+		}
+	}
+	return fmt.Errorf("field %s (key %q): the query returned no column %q; returned columns are [%s]. Either %s, or tag the field key:\"%s,omitempty\" if the column can be missing",
+		fieldName, key, key, strings.Join(columns, ", "), hint, key)
+}
+
+// decodeValue stores a Neo4j value into field. A nil value leaves the field at
+// its zero value.
+func decodeValue(value any, field reflect.Value) error {
+	if value == nil {
+		return nil
+	}
+
+	ft := field.Type()
+	if ft.Kind() == reflect.Ptr {
+		nv := reflect.New(ft.Elem())
+		if err := decodeValue(value, nv.Elem()); err != nil {
+			return err
+		}
+		field.Set(nv)
+		return nil
+	}
+
+	if reflect.TypeOf(value).AssignableTo(ft) {
+		field.Set(reflect.ValueOf(value))
+		return nil
+	}
+
+	switch ft.Kind() {
 	case reflect.Struct:
-		cypher.decodeStruct(value, field)
+		return decodeStruct(value, field)
 	case reflect.Slice:
-		cypher.decodeSlice(value, field, structField, key)
-	default:
-		// fallback (e.g., string, float64, etc.)
-		cypher.attemptAssignment(value, field, fieldType.Name(), structField.Name, key)
+		return decodeSlice(value, field)
 	}
-	if cypher.Debug && cypher.Error != nil {
-		fmt.Println("      Raw Value From Neo4j: ", value)
-		fmt.Println("            Raw Value type: ", reflect.TypeOf(value))
-		fmt.Println("Key used to get from Neo4j: ", key)
-		fmt.Println("    Your Result Field Name: ", structField.Name)
-		fmt.Println("    Your Result Field Type: ", fieldType.Name())
-	}
+	return mismatchError(value, ft)
 }
 
-func (cypher *CypherQuery) attemptAssignment(value any, field reflect.Value, fieldName string, structFieldName string, key string) bool {
-	if !reflect.TypeOf(value).AssignableTo(field.Type()) {
-		cypher.Error = fmt.Errorf("cannot convert %T to %s for field %s and key %s", value, fieldName, structFieldName, key)
-		return false
+func decodeStruct(value any, field reflect.Value) error {
+	switch v := value.(type) {
+	case neo4j.Node:
+		handleCustomNodeTags(field, v)
+		if err := jsonDecoder(v.Props, field); err != nil {
+			return fmt.Errorf("decoding node properties into %s (properties are matched by json tags): %w", typeName(field.Type()), err)
+		}
+		return nil
+	case neo4j.Relationship:
+		handleCustomRelationshipTags(field, v)
+		if err := jsonDecoder(v.Props, field); err != nil {
+			return fmt.Errorf("decoding relationship properties into %s (properties are matched by json tags): %w", typeName(field.Type()), err)
+		}
+		return nil
+	case map[string]any:
+		return decodeMap(v, field)
 	}
-	field.Set(reflect.ValueOf(value))
-	return true
+	return fmt.Errorf("cannot decode a Neo4j %T into struct %s. Struct fields accept a node, a relationship, or a map: return the whole node (RETURN u) or a map (RETURN {name: u.name} AS u), or change the field to %T",
+		value, typeName(field.Type()), value)
 }
 
-func (cypher *CypherQuery) debugPrintResult(result *neo4j.EagerResult, slice reflect.Value, elemType reflect.Type) {
+func decodeSlice(value any, field reflect.Value) error {
+	rv := reflect.ValueOf(value)
+	if rv.Kind() != reflect.Slice {
+		return mismatchError(value, field.Type())
+	}
+
+	out := reflect.MakeSlice(field.Type(), rv.Len(), rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		if err := decodeValue(rv.Index(i).Interface(), out.Index(i)); err != nil {
+			return fmt.Errorf("list element %d: %w", i, err)
+		}
+	}
+	field.Set(out)
+	return nil
+}
+
+func decodeMap(m map[string]any, field reflect.Value) error {
+	t := field.Type()
+	for i := 0; i < t.NumField(); i++ {
+		sf := t.Field(i)
+		key, nullable, err := keyTag(sf, t, true)
+		if err != nil {
+			return err
+		}
+
+		v, ok := m[key]
+		if !ok {
+			if nullable {
+				continue
+			}
+			keys := make([]string, 0, len(m))
+			for k := range m {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			return fmt.Errorf("field %s (key %q): the map has no key %q; its keys are [%s]. Add it to the map in Cypher, or tag the field key:\"%s,omitempty\" if it can be missing",
+				sf.Name, key, key, strings.Join(keys, ", "), key)
+		}
+
+		if err := decodeValue(v, field.Field(i)); err != nil {
+			return fmt.Errorf("field %s (key %q): %w", sf.Name, key, err)
+		}
+	}
+	return nil
+}
+
+// mismatchError explains why a Neo4j value cannot be stored in a Go type and
+// how to fix it.
+func mismatchError(value any, target reflect.Type) error {
+	base := fmt.Sprintf("cannot store a Neo4j value of type %T in a field of type %s", value, typeName(target))
+
+	var hint string
+	switch value.(type) {
+	case int64:
+		switch target.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			hint = "Neo4j integers are always int64; change the field to int64 (or *int64 if it can be null)"
+		}
+	case float64:
+		if target.Kind() == reflect.Float32 {
+			hint = "Neo4j floats are always float64; change the field to float64"
+		}
+	case []any:
+		if target.Kind() != reflect.Slice {
+			hint = "the value is a list; use a slice field such as []string or []any"
+		}
+	case map[string]any:
+		if target.Kind() == reflect.Map {
+			hint = "Neo4j maps decode as map[string]any; use map[string]any or a struct with key tags"
+		} else {
+			hint = "the value is a map; use a struct with key tags or map[string]any"
+		}
+	case neo4j.Node:
+		hint = "the value is a whole node; return a property instead (RETURN u.name AS name), or use a neo4j.Node or struct field"
+	case neo4j.Relationship:
+		hint = "the value is a whole relationship; return a property instead (RETURN r.since AS since), or use a neo4j.Relationship or struct field"
+	}
+	if hint == "" {
+		hint = fmt.Sprintf("change the field to %T, or convert the value in Cypher (toInteger, toFloat, toString)", value)
+	}
+	return fmt.Errorf("%s; %s", base, hint)
+}
+
+// debugLog reports the mapping outcome through slog when Debug is set.
+// failedRecord is the index of the record that failed to map, or -1.
+func (cypher *CypherQuery) debugLog(result *neo4j.EagerResult, slice reflect.Value, failedRecord int) {
+	if !cypher.Debug {
+		return
+	}
+
+	attrs := []any{
+		"query", cypher.Query,
+		"columns", result.Keys,
+		"records", len(result.Records),
+	}
+
+	if t := reflect.TypeOf(cypher.Result); t != nil && t.Kind() == reflect.Ptr && t.Elem().Kind() == reflect.Slice && t.Elem().Elem().Kind() == reflect.Struct {
+		elemType := t.Elem().Elem()
+		keys := make([]string, 0, elemType.NumField())
+		for i := 0; i < elemType.NumField(); i++ {
+			keys = append(keys, elemType.Field(i).Tag.Get("key"))
+		}
+		attrs = append(attrs, "result_keys", keys)
+	}
+	if slice.IsValid() {
+		attrs = append(attrs, "result", slice.Interface())
+	}
+	if failedRecord >= 0 {
+		attrs = append(attrs, "failed_record", result.Records[failedRecord].AsMap())
+	}
 	if cypher.Error != nil {
-		fmt.Println("NEOFORGE ERROR: ", cypher.Error)
+		attrs = append(attrs, "err", cypher.Error)
 	}
-	fmt.Println("Result: ", slice.Interface())
-	fmt.Println("--------------------------------")
-	elemPtr := reflect.New(elemType)
-	elem := elemPtr.Elem()
-	keys := make([]string, 0)
-	for i := 0; i < elem.NumField(); i++ {
-		structField := elemType.Field(i)
-		keys = append(keys, structField.Tag.Get("key"))
-	}
-	fmt.Printf("Record Keys: %s\n", keys)
 
-	fmt.Println("Neo4j Keys: ", result.Keys, "\n# of Records: ", len(result.Records))
+	slog.Info("neoforge: debug", attrs...)
 }

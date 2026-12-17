@@ -46,17 +46,17 @@ func Walk(models []any) ([]Object, []error) {
 		case Labeler:
 			label, scope = labeler.GetLabel(), NodeScope
 			if label == "" {
-				errs = append(errs, fmt.Errorf("schema: %T.GetLabel() returned an empty label", m))
+				errs = append(errs, fmt.Errorf("neoforge/schema: %T.GetLabel() returned an empty label", m))
 				continue
 			}
 		case RelLabeler:
 			label, scope = labeler.GetRelType(), RelScope
 			if label == "" {
-				errs = append(errs, fmt.Errorf("schema: %T.GetRelType() returned an empty relationship type", m))
+				errs = append(errs, fmt.Errorf("neoforge/schema: %T.GetRelType() returned an empty relationship type", m))
 				continue
 			}
 		default:
-			errs = append(errs, fmt.Errorf("schema: %T implements neither Labeler (GetLabel) nor RelLabeler (GetRelType); cannot contribute schema", m))
+			errs = append(errs, missingLabelerError(m))
 			continue
 		}
 
@@ -66,6 +66,10 @@ func Walk(models []any) ([]Object, []error) {
 
 		if provider, ok := m.(Provider); ok {
 			for _, o := range provider.SchemaObjects() {
+				if o.Scope != scope {
+					errs = append(errs, scopeMismatchError(m, o, scope))
+					continue
+				}
 				if o.Label == "" {
 					o.Label = label
 				}
@@ -84,7 +88,7 @@ func walkTags(m any, label string, scope Scope) ([]Object, []error) {
 		v = v.Elem()
 	}
 	if v.Kind() != reflect.Struct {
-		return nil, []error{fmt.Errorf("schema: %s: expected a struct, got %s", label, v.Kind())}
+		return nil, []error{fmt.Errorf("neoforge/schema: %s: expected a struct, got %s", label, v.Kind())}
 	}
 
 	var objs []Object
@@ -99,7 +103,7 @@ func walkTags(m any, label string, scope Scope) ([]Object, []error) {
 
 		prop, ok := jsonProp(field)
 		if !ok {
-			errs = append(errs, fmt.Errorf("schema: %s.%s has a neo tag but no usable json tag to source the property name from", label, field.Name))
+			errs = append(errs, fmt.Errorf("neoforge/schema: %s.%s has a neo tag but no json tag; the property name comes from the json tag, so add json:\"<property>\" or remove the neo tag", label, field.Name))
 			continue
 		}
 
@@ -177,7 +181,7 @@ func directiveToObject(directive, label, prop string, field reflect.StructField,
 	case "type":
 		pt, err := neoType(field.Type)
 		if err != nil {
-			return Object{}, fmt.Errorf("schema: %s.%s: %w", label, prop, err)
+			return Object{}, fmt.Errorf("neoforge/schema: %s.%s: %w", label, prop, err)
 		}
 		return Object{Kind: KindConstraint, Constraint: PropType, Scope: scope, Label: label, Properties: []string{prop}, PropType: pt}, nil
 	case "index":
@@ -190,11 +194,11 @@ func directiveToObject(directive, label, prop string, field reflect.StructField,
 		case "point":
 			ik = PointIndex
 		default:
-			return Object{}, fmt.Errorf("schema: %s.%s: unknown index type %q (want range|text|point; fulltext/vector go through SchemaObjects)", label, prop, arg)
+			return Object{}, fmt.Errorf("neoforge/schema: %s.%s: unknown index type %q (want range|text|point; fulltext/vector go through SchemaObjects)", label, prop, arg)
 		}
 		return Object{Kind: KindIndex, Index: ik, Scope: scope, Label: label, Properties: []string{prop}}, nil
 	default:
-		return Object{}, fmt.Errorf("schema: %s.%s: unknown neo directive %q", label, prop, directive)
+		return Object{}, fmt.Errorf("neoforge/schema: %s.%s: unknown neo directive %q; valid directives are unique, key, exists, type, index, index:range, index:text, index:point", label, prop, directive)
 	}
 }
 
@@ -236,6 +240,30 @@ func neoType(t reflect.Type) (string, error) {
 		}
 		return "LIST<" + elem + " NOT NULL>", nil
 	default:
-		return "", fmt.Errorf("cannot derive a Neo4j type for the `type` constraint from Go kind %s", t.Kind())
+		return "", fmt.Errorf("cannot derive a Neo4j type for the `type` constraint from Go type %s; supported types are string, bool, integers, floats, and slices of these. Remove the `type` directive or change the field type", t)
 	}
+}
+
+// missingLabelerError explains why a model has no label, including the common
+// case of methods declared on a pointer receiver while a value was passed.
+func missingLabelerError(m any) error {
+	t := reflect.TypeOf(m)
+	if t != nil && t.Kind() != reflect.Ptr {
+		pt := reflect.PointerTo(t)
+		labelerType := reflect.TypeOf((*Labeler)(nil)).Elem()
+		relLabelerType := reflect.TypeOf((*RelLabeler)(nil)).Elem()
+		if pt.Implements(labelerType) || pt.Implements(relLabelerType) {
+			return fmt.Errorf("neoforge/schema: %s has GetLabel/GetRelType on a pointer receiver, but a value was passed; pass &%s{} instead of %s{}", t, t.Name(), t.Name())
+		}
+	}
+	return fmt.Errorf("neoforge/schema: %T implements neither Labeler nor RelLabeler; add a GetLabel() string method (node) or GetRelType() string method (relationship)", m)
+}
+
+// scopeMismatchError reports a SchemaObjects() entry whose node/relationship
+// scope does not match the model's.
+func scopeMismatchError(m any, o Object, scope Scope) error {
+	if scope == RelScope {
+		return fmt.Errorf("neoforge/schema: %T is a relationship model (GetRelType) but SchemaObjects() returned node object %q; use the Rel* constructors (e.g. RelUniqueConstraint instead of UniqueConstraint)", m, o.DerivedName())
+	}
+	return fmt.Errorf("neoforge/schema: %T is a node model (GetLabel) but SchemaObjects() returned relationship object %q; use the node constructors (e.g. UniqueConstraint instead of RelUniqueConstraint)", m, o.DerivedName())
 }

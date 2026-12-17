@@ -5,8 +5,8 @@
 // both sources into a normalized []Object, and Apply reconciles them against a
 // live database additively (never destructive) at startup.
 //
-// See the design notes in the models manifest (storage/models/manifest.go) for
-// the tag vocabulary and naming rules.
+// See the "Schema management" section of the module README for the tag
+// vocabulary and naming rules.
 package schema
 
 import (

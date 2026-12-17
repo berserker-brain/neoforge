@@ -1,9 +1,10 @@
 package neoforge
 
 import (
-	"errors"
-	"log"
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
@@ -27,46 +28,51 @@ func (cr *CypherRepository) RunQuery(cypher *CypherQuery) {
 	cr.parseNeo4jResults(result, err, cypher)
 }
 
+// RunReadTransaction runs every query in readTransaction, in order, inside a
+// single managed read transaction. If any query fails, the transaction is
+// rolled back, OnRollback (if set) is called, and the error is returned. On
+// success OnCommit (if set) is called.
 func (cr *CypherRepository) RunReadTransaction(readTransaction *CypherTransaction) error {
-	session := cr.Driver.NewSession(cr.Ctx, neo4j.SessionConfig{
-		DatabaseName: cr.Database,
-	})
-	defer session.Close(cr.Ctx)
-
-	_, err := session.ExecuteRead(cr.Ctx, cr.basicTransaction(readTransaction))
-
-	if err != nil && readTransaction.OnRollback != nil {
-		readTransaction.OnRollback()
-		return err
-	}
-
-	if readTransaction.OnCommit != nil {
-		readTransaction.OnCommit()
-	}
-	return session.Close(cr.Ctx)
+	return cr.runTransaction(readTransaction, false)
 }
 
+// RunWriteTransaction is RunReadTransaction for a managed write transaction.
 func (cr *CypherRepository) RunWriteTransaction(writeTransaction *CypherTransaction) error {
+	return cr.runTransaction(writeTransaction, true)
+}
+
+func (cr *CypherRepository) runTransaction(transaction *CypherTransaction, write bool) error {
 	session := cr.Driver.NewSession(cr.Ctx, neo4j.SessionConfig{
 		DatabaseName: cr.Database,
 	})
 	defer session.Close(cr.Ctx)
 
-	_, err := session.ExecuteWrite(cr.Ctx, cr.basicTransaction(writeTransaction))
-
-	if err != nil && writeTransaction.OnRollback != nil {
-		writeTransaction.OnRollback()
-		return err
+	var err error
+	if write {
+		_, err = session.ExecuteWrite(cr.Ctx, cr.basicTransaction(transaction))
+	} else {
+		_, err = session.ExecuteRead(cr.Ctx, cr.basicTransaction(transaction))
 	}
 
-	if writeTransaction.OnCommit != nil {
-		writeTransaction.OnCommit()
+	if err != nil {
+		if transaction.OnRollback != nil {
+			transaction.OnRollback()
+		}
+		return transactionError(transaction, err)
+	}
+
+	if transaction.OnCommit != nil {
+		transaction.OnCommit()
 	}
 	return session.Close(cr.Ctx)
 }
 
 func (cr *CypherRepository) basicTransaction(transaction *CypherTransaction) func(tx neo4j.ManagedTransaction) (any, error) {
 	return func(tx neo4j.ManagedTransaction) (any, error) {
+		// The driver may retry this function; clear errors from a previous attempt.
+		for _, cypher := range transaction.Queries {
+			cypher.Error = nil
+		}
 		for _, cypher := range transaction.Queries {
 			result, err := tx.Run(cr.Ctx, cypher.Query, cypher.Params)
 			if err != nil {
@@ -107,27 +113,46 @@ func (cr *CypherRepository) basicTransaction(transaction *CypherTransaction) fun
 	}
 }
 
+// transactionError points at the query that failed, if any. The query's own
+// error is wrapped so errors.Is / errors.As still work.
+func transactionError(transaction *CypherTransaction, err error) error {
+	for i, cypher := range transaction.Queries {
+		if cypher.Error != nil {
+			return fmt.Errorf("%w (transaction query %d of %d)", cypher.Error, i+1, len(transaction.Queries))
+		}
+	}
+	return fmt.Errorf("neoforge: transaction failed: %w", err)
+}
+
+// parseNeo4jError prefixes Neo4j errors, adding a short category for common
+// client errors. The original error is wrapped, so errors.As with
+// *neo4j.Neo4jError still works.
 func (cr *CypherRepository) parseNeo4jError(err error) error {
 	if err == nil {
 		return nil
 	}
 
-	if strings.Contains(err.Error(), "Neo.ClientError.Statement.SyntaxError") {
-		log.Println(err.Error())
-		return errors.New("syntax error: " + err.Error())
+	msg := err.Error()
+	var category string
+	switch {
+	case strings.Contains(msg, "Neo.ClientError.Statement.SyntaxError"):
+		category = "syntax error"
+	case strings.Contains(msg, "Neo.ClientError.Schema.ConstraintValidationFailed"):
+		category = "constraints failed"
+	case strings.Contains(msg, "Neo.ClientError.Statement.ParameterMissing"):
+		category = "missing parameters (pass them in CypherQuery.Params)"
+	default:
+		return fmt.Errorf("neoforge: %w", err)
 	}
 
-	if strings.Contains(err.Error(), "Neo.ClientError.Schema.ConstraintValidationFailed") {
-		log.Println(err.Error())
-		return errors.New("constraints failed: " + err.Error())
+	attrs := []any{"category", category, "err", err}
+	var neoErr *neo4j.Neo4jError
+	if errors.As(err, &neoErr) {
+		attrs = append(attrs, "code", neoErr.Code)
 	}
+	slog.Warn("neoforge: query failed", attrs...)
 
-	if strings.Contains(err.Error(), "Neo.ClientError.Statement.ParameterMissing") {
-		log.Println(err.Error())
-		return errors.New("missing parameters: " + err.Error())
-	}
-
-	return err
+	return fmt.Errorf("neoforge: %s: %w", category, err)
 }
 
 func (cr *CypherRepository) parseNeo4jResults(result *neo4j.EagerResult, err error, cypher *CypherQuery) {

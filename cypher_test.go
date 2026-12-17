@@ -19,8 +19,27 @@ func TestParseResult_resultIsNotSlice(t *testing.T) {
 		}{},
 	}
 	query.ParseResult(mockNeo4jResult([]string{"key1", "key2"}, []any{1, "value2"}, 1))
-	assert.Equal(t, query.Error, errors.New("error with result struct: result must be a slice of structs. Set CypherQuery.Result to nil if you don't want results"))
-	assert.Error(t, query.Error)
+	assert.ErrorContains(t, query.Error, "neoforge: CypherQuery.Result must be a pointer to a slice of structs (*[]T)")
+}
+
+func TestParseResult_resultIsSliceNotPointer(t *testing.T) {
+	query := neoforge.CypherQuery{
+		Result: []struct {
+			Key1 int64 `key:"key1"`
+		}{},
+	}
+	query.ParseResult(mockNeo4jResult([]string{"key1"}, []any{int64(1)}, 1))
+	assert.ErrorContains(t, query.Error, "neoforge: CypherQuery.Result must be a pointer to a slice of structs (*[]T), got []struct")
+}
+
+func TestParseResult_resultIsSliceOfPointers(t *testing.T) {
+	var rows []*struct {
+		Key1 int64 `key:"key1"`
+	}
+	query := neoforge.CypherQuery{Result: &rows}
+	query.ParseResult(mockNeo4jResult([]string{"key1"}, []any{int64(1)}, 1))
+	assert.EqualError(t, query.Error, "neoforge: CypherQuery.Result slice elements must be structs, not pointers; use *[]T instead of *[]*T")
+	assert.Empty(t, rows)
 }
 
 func TestParseResult_resultIsMissingCypherKeys(t *testing.T) {
@@ -33,7 +52,7 @@ func TestParseResult_resultIsMissingCypherKeys(t *testing.T) {
 
 	query.ParseResult(mockNeo4jResult([]string{"key1", "key2"}, []any{1, "value2"}, 1))
 	assert.Error(t, query.Error)
-	assert.Equal(t, query.Error, errors.New("error with result struct: no key tag found for field: Key1"))
+	assert.EqualError(t, query.Error, `neoforge: mapping record 0 into anonymous struct: field Key1 has no key tag; add key:"<column name>" matching a RETURN column`)
 
 	query = neoforge.CypherQuery{
 		Result: &[]struct {
@@ -44,7 +63,7 @@ func TestParseResult_resultIsMissingCypherKeys(t *testing.T) {
 
 	query.ParseResult(mockNeo4jResult([]string{"key1", "key2"}, []any{1, "value2"}, 1))
 	assert.Error(t, query.Error)
-	assert.Equal(t, query.Error, errors.New("error with result struct: no key tag found for field: Key2"))
+	assert.ErrorContains(t, query.Error, "field Key2 has no key tag")
 }
 
 func TestParseResult_catchesInvalidCypherKeys(t *testing.T) {
@@ -57,7 +76,7 @@ func TestParseResult_catchesInvalidCypherKeys(t *testing.T) {
 
 	query.ParseResult(mockNeo4jResult([]string{"key1", "some_other_key"}, []any{1, 2}, 1))
 	assert.Error(t, query.Error)
-	assert.Equal(t, query.Error, errors.New("no value from neo4j found for key: not_in_result"))
+	assert.ErrorContains(t, query.Error, `field Key2 (key "not_in_result"): the query returned no column "not_in_result"; returned columns are [key1, some_other_key]`)
 }
 
 func TestParseResult_catchesTypeMismatch(t *testing.T) {
@@ -71,7 +90,7 @@ func TestParseResult_catchesTypeMismatch(t *testing.T) {
 
 	query.ParseResult(mockNeo4jResult([]string{"key1", "key2"}, []any{1, "value2"}, 1))
 	assert.Error(t, query.Error)
-	assert.Equal(t, query.Error, errors.New("cannot convert int to string for field Key1 and key key1"))
+	assert.ErrorContains(t, query.Error, `field Key1 (key "key1"): cannot store a Neo4j value of type int in a field of type string`)
 }
 
 func TestParseResult_resultIsNilSoDoesntTryToParse(t *testing.T) {
@@ -87,7 +106,7 @@ func TestParseResult_EmptyOkDoesntErrorIfNoRecords(t *testing.T) {
 		Key2 string `key:"key2"`
 	}{}
 	query := neoforge.CypherQuery{
-		Result: &res,
+		Result:  &res,
 		EmptyOk: true,
 	}
 
@@ -102,7 +121,7 @@ func TestParseResult_EmptyOkStillReturnsDataWhenAvailable(t *testing.T) {
 		Key2 string `key:"key2"`
 	}{}
 	query := neoforge.CypherQuery{
-		Result: &res,
+		Result:  &res,
 		EmptyOk: true,
 	}
 
@@ -750,4 +769,124 @@ func TestParseResult_theBehemothAsAPointerNilResult(t *testing.T) {
 	assert.Equal(t, 0, len(dormammu[0].MyMapSlice))
 	assert.Nil(t, dormammu[0].MyMapOfStructs)
 	assert.Equal(t, 0, len(dormammu[0].MyMapOfStructsSlice))
+}
+
+func TestParseResult_errorMessagesExplainTheFix(t *testing.T) {
+	type Addr struct {
+		City string `json:"city"`
+	}
+	type User struct {
+		Phone string `json:"phone"`
+	}
+
+	cases := []struct {
+		name   string
+		result any
+		keys   []string
+		values []any
+		want   []string
+	}{
+		{
+			name: "unaliased property column",
+			result: &[]struct {
+				Name string `key:"name"`
+			}{},
+			keys: []string{"u.name"}, values: []any{"bob"},
+			want: []string{"returned columns are [u.name]", "RETURN u.name AS name", `key:"name,omitempty"`},
+		},
+		{
+			name: "int64 into int",
+			result: &[]struct {
+				Age int `key:"age"`
+			}{},
+			keys: []string{"age"}, values: []any{int64(3)},
+			want: []string{"Neo4j integers are always int64"},
+		},
+		{
+			name: "list into map names the target type",
+			result: &[]struct {
+				Tags map[string]any `key:"tags"`
+			}{},
+			keys: []string{"tags"}, values: []any{[]any{"x"}},
+			want: []string{"field of type map[string]interface {}", "the value is a list"},
+		},
+		{
+			name: "map decoded into struct with json tags",
+			result: &[]struct {
+				A Addr `key:"a"`
+			}{},
+			keys: []string{"a"}, values: []any{map[string]any{"city": "x"}},
+			want: []string{`field A (key "a"): field City in neoforge_test.Addr has no key tag; add key:"city"`},
+		},
+		{
+			name: "scalar into struct",
+			result: &[]struct {
+				U User `key:"u"`
+			}{},
+			keys: []string{"u"}, values: []any{"bob"},
+			want: []string{`field U (key "u"): cannot decode a Neo4j string into struct neoforge_test.User`, "RETURN u"},
+		},
+		{
+			name: "node property type mismatch",
+			result: &[]struct {
+				U User `key:"u"`
+			}{},
+			keys: []string{"u"}, values: []any{neo4j.Node{Props: map[string]any{"phone": int64(5)}}},
+			want: []string{`field U (key "u"): decoding node properties into neoforge_test.User`, "json: cannot unmarshal number"},
+		},
+		{
+			name: "whole node into string",
+			result: &[]struct {
+				Name string `key:"u"`
+			}{},
+			keys: []string{"u"}, values: []any{neo4j.Node{}},
+			want: []string{"the value is a whole node"},
+		},
+		{
+			name: "list element context",
+			result: &[]struct {
+				Ids []string `key:"ids"`
+			}{},
+			keys: []string{"ids"}, values: []any{[]any{"a", int64(2)}},
+			want: []string{`field Ids (key "ids"): list element 1: cannot store a Neo4j value of type int64 in a field of type string`},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q := neoforge.CypherQuery{Result: tc.result}
+			q.ParseResult(mockNeo4jResult(tc.keys, tc.values, 1))
+			for _, w := range tc.want {
+				assert.ErrorContains(t, q.Error, w)
+			}
+		})
+	}
+}
+
+func TestParseResult_stopsAtFirstFailingRecordAndKeepsEarlierRows(t *testing.T) {
+	var rows []struct {
+		N int64 `key:"n"`
+	}
+	result := &neo4j.EagerResult{
+		Keys: []string{"n"},
+		Records: []*neo4j.Record{
+			{Keys: []string{"n"}, Values: []any{int64(1)}},
+			{Keys: []string{"n"}, Values: []any{"oops"}},
+			{Keys: []string{"n"}, Values: []any{int64(3)}},
+		},
+	}
+	q := neoforge.CypherQuery{Result: &rows}
+	q.ParseResult(result)
+	assert.ErrorContains(t, q.Error, "neoforge: mapping record 1 into anonymous struct")
+	assert.Len(t, rows, 1)
+	assert.Equal(t, int64(1), rows[0].N)
+}
+
+func TestErrNoRecordsIsSentinel(t *testing.T) {
+	var rows []struct {
+		N int64 `key:"n"`
+	}
+	q := neoforge.CypherQuery{Result: &rows}
+	q.ParseResult(&neo4j.EagerResult{Keys: []string{"n"}})
+	assert.True(t, errors.Is(q.Error, neoforge.ErrNoRecords))
 }

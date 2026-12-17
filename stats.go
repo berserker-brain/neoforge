@@ -2,6 +2,7 @@ package neoforge
 
 import (
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -53,7 +54,27 @@ func (s *Stats) FromResultSummary(summary neo4j.ResultSummary) {
 		s.ConstraintsRemoved = sum.ConstraintsRemoved()
 	}
 
-	s.PrintNotifications(true)
+	s.logWarnings()
+}
+
+// logWarnings logs Neo4j WARNING notifications (except UnknownLabelWarning)
+// through slog.
+func (s *Stats) logWarnings() {
+	for _, n := range s.Notifications {
+		if n.RawSeverityLevel() != "WARNING" || strings.Contains(n.Code(), "UnknownLabelWarning") {
+			continue
+		}
+		attrs := []any{
+			"code", n.Code(),
+			"category", n.RawCategory(),
+			"title", n.Title(),
+			"description", n.Description(),
+		}
+		if p := n.Position(); p != nil {
+			attrs = append(attrs, "line", p.Line(), "column", p.Column(), "offset", p.Offset())
+		}
+		slog.Warn("neoforge: Neo4j notification", attrs...)
+	}
 }
 
 func (s *Stats) Print() {
@@ -106,6 +127,21 @@ func (s *Stats) PrintNotifications(onlyPrintWarnings bool) {
 			(notification.RawSeverityLevel() != "WARNING" ||
 				strings.Contains(notification.Code(), "UnknownLabelWarning")) {
 			continue
+		}
+
+		header := "neo4j: " + notification.RawSeverityLevel()
+		header += " " + notification.RawCategory()
+		fmt.Println(header)
+
+		fmt.Println("\t" + notification.Code())
+		fmt.Println("\t" + notification.Title())
+		fmt.Println("\t" + notification.Description())
+
+		// Add nil check for position
+		if position := notification.Position(); position != nil {
+			fmt.Print("\tat Line ", position.Line())
+			fmt.Print(" Column ", position.Column())
+			fmt.Println(" Offset ", position.Offset())
 		}
 	}
 }

@@ -27,10 +27,10 @@ func (o Object) forPattern() string {
 // IF NOT EXISTS so Apply is idempotent and additive.
 func (o Object) Cypher() (string, error) {
 	if o.Label == "" {
-		return "", fmt.Errorf("schema: object %q has no label", o.DerivedName())
+		return "", fmt.Errorf("neoforge/schema: object %q has no label; set one in the constructor. Only objects returned from a model's SchemaObjects() inherit the model's label, not objects passed in Contribution.Objects", o.DerivedName())
 	}
 	if len(o.Properties) == 0 {
-		return "", fmt.Errorf("schema: object %q has no properties", o.DerivedName())
+		return "", fmt.Errorf("neoforge/schema: object %q has no properties", o.DerivedName())
 	}
 	switch o.Kind {
 	case KindConstraint:
@@ -38,7 +38,7 @@ func (o Object) Cypher() (string, error) {
 	case KindIndex:
 		return o.indexCypher()
 	default:
-		return "", fmt.Errorf("schema: object %q has unknown kind %d", o.DerivedName(), o.Kind)
+		return "", fmt.Errorf("neoforge/schema: object %q has unknown kind %d", o.DerivedName(), o.Kind)
 	}
 }
 
@@ -53,19 +53,19 @@ func (o Object) constraintCypher() (string, error) {
 		return head + o.propExpr() + " IS " + o.keyKeyword(), nil
 	case Exists:
 		if len(o.Properties) != 1 {
-			return "", fmt.Errorf("schema: %s: existence constraints are single-property only", name)
+			return "", fmt.Errorf("neoforge/schema: %s: existence constraints are single-property only", name)
 		}
 		return head + o.propRef(o.Properties[0]) + " IS NOT NULL", nil
 	case PropType:
 		if len(o.Properties) != 1 {
-			return "", fmt.Errorf("schema: %s: property-type constraints are single-property only", name)
+			return "", fmt.Errorf("neoforge/schema: %s: property-type constraints are single-property only", name)
 		}
 		if o.PropType == "" {
-			return "", fmt.Errorf("schema: %s: property-type constraint has no type", name)
+			return "", fmt.Errorf("neoforge/schema: %s: property-type constraint has no type", name)
 		}
 		return head + o.propRef(o.Properties[0]) + " IS :: " + o.PropType, nil
 	default:
-		return "", fmt.Errorf("schema: %s: unknown constraint kind %q", name, o.Constraint)
+		return "", fmt.Errorf("neoforge/schema: %s: unknown constraint kind %q", name, o.Constraint)
 	}
 }
 
@@ -84,7 +84,7 @@ func (o Object) indexCypher() (string, error) {
 	switch o.Index {
 	case RangeIndex, TextIndex, PointIndex:
 		if o.Index != RangeIndex && len(o.Properties) != 1 {
-			return "", fmt.Errorf("schema: %s: %s indexes are single-property only", name, o.Index)
+			return "", fmt.Errorf("neoforge/schema: %s: %s indexes are single-property only", name, o.Index)
 		}
 		refs := o.propRefs()
 		return fmt.Sprintf("CREATE %s INDEX %s IF NOT EXISTS FOR %s ON (%s)",
@@ -95,13 +95,13 @@ func (o Object) indexCypher() (string, error) {
 		return o.withOptions(stmt), nil
 	case VectorIndex:
 		if len(o.Properties) != 1 {
-			return "", fmt.Errorf("schema: %s: vector indexes are single-property only", name)
+			return "", fmt.Errorf("neoforge/schema: %s: vector indexes are single-property only", name)
 		}
 		stmt := fmt.Sprintf("CREATE VECTOR INDEX %s IF NOT EXISTS FOR %s ON (%s)",
 			name, o.forPattern(), o.propRef(o.Properties[0]))
 		return o.withOptions(stmt), nil
 	default:
-		return "", fmt.Errorf("schema: %s: unknown index kind %q", name, o.Index)
+		return "", fmt.Errorf("neoforge/schema: %s: unknown index kind %q", name, o.Index)
 	}
 }
 

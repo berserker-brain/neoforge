@@ -2,7 +2,7 @@ package neoforge_test
 
 import (
 	"testing"
-	
+
 	"github.com/berserker-brain/neoforge"
 	"github.com/neo4j/neo4j-go-driver/v5/neo4j"
 	"github.com/stretchr/testify/assert"
@@ -38,4 +38,9 @@ func TestParseRelationship_parsesJsonStructCorrectly(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "John", relationship.FirstName)
 	assert.Equal(t, "User", relationship.Label)
+}
+
+func TestParseNode_nonStructNamesType(t *testing.T) {
+	_, err := neoforge.ParseNode[string](neo4j.Node{})
+	assert.EqualError(t, err, "neoforge: ParseNode[string]: T must be a struct, got string")
 }
