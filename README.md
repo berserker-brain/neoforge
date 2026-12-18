@@ -5,7 +5,11 @@ A small Go package on top of [neo4j-go-driver/v5](https://github.com/neo4j/neo4j
 - runs Cypher against Neo4j and maps result rows into structs using `key` tags,
 - runs several queries in one read or write transaction, with optional commit/rollback callbacks,
 - decodes `neo4j.Node` / `neo4j.Relationship` values into structs using `json` tags,
+- turns model structs into write parameters using the same `json` tags ([`Props` and `PropsPattern`](#writing-models-props-and-propspattern)),
 - declares constraints and indexes on your model structs and applies them at startup (the [`schema`](#schema-management-schema-subpackage) subpackage).
+
+> [!IMPORTANT]
+> **Read [RECOMMENDED_USAGE.md](RECOMMENDED_USAGE.md) before using neoforge in a service.** This README is the reference for each feature. The guide explains how they fit together: one repository per database user, models in their own package, labels and relationship types taken from the models, writes built with `Props`, `RunReadQuery` for reads, `ErrNoRecords` as 404, and schema declared with struct tags. Code that skips it tends to end up with label strings, relationship registries and property lists duplicated across the codebase.
 
 ## Install
 
@@ -61,9 +65,12 @@ repo := &neoforge.CypherRepository{
 
 ## Running queries
 
-### `RunQuery`
+### `RunQuery` and `RunReadQuery`
 
-`RunQuery` runs one statement (auto-commit, eager results). It never returns an error directly. Check `q.Error` afterwards.
+Both run one statement (auto-commit, eager results). They never return an error directly. Check `q.Error` afterwards.
+
+- **`RunQuery`** runs in write mode. Use it for queries that write.
+- **`RunReadQuery`** runs in read mode. Use it for queries that only read. The server rejects any write in the query (`q.Error` starts with `neoforge: write in read mode`), so a read path can't change data by mistake. In a cluster, read mode also routes the query to followers or read replicas instead of the leader. Reads still see your app's earlier writes, because the driver's bookmarks keep them causally consistent.
 
 ```go
 var rows []struct {
@@ -77,7 +84,7 @@ q := neoforge.CypherQuery{
     Result:  &rows,
     EmptyOk: true,
 }
-repo.RunQuery(&q)
+repo.RunReadQuery(&q)
 if q.Error != nil {
     return q.Error
 }
@@ -86,7 +93,7 @@ if q.Error != nil {
 
 ### `RunQuickQuery`
 
-A generic shorthand for the common case. It always sets `EmptyOk: true`.
+A generic shorthand for the common case. It always sets `EmptyOk: true` and runs through `RunQuery` (write mode).
 
 ```go
 type row struct {
@@ -226,6 +233,45 @@ m, err := neoforge.ParseRelationship[MemberOf](rel)
 - On relationships, a `db` tag containing `label` fills the field (which must be `string`) with the relationship type.
 - `T` must be a struct.
 
+## Writing models: `Props` and `PropsPattern`
+
+These go the other way from `ParseNode`: they turn a struct into Cypher parameters, using the same `json` tags. Whatever you write with them reads back through `ParseNode` or a model field in a result row.
+
+```go
+u := models.User{ID: "u1", Email: "ada@example.com", Name: "Ada"}
+
+// CREATE and SET +=: one map parameter.
+create := neoforge.CypherQuery{
+    Query:  "CREATE (u:" + u.GetLabel() + " $props)",
+    Params: map[string]any{"props": neoforge.Props(u)},
+}
+
+// MERGE can't take a map parameter, so render a map literal for the identity.
+match, params := neoforge.PropsPattern(u, "u", "id") // "{id: $u_id}", {"u_id": "u1"}
+upsert := neoforge.CypherQuery{
+    Query:  "MERGE (u:" + u.GetLabel() + " " + match + ") SET u += $props",
+    Params: neoforge.MergeParams(params, map[string]any{"props": neoforge.Props(u)}),
+}
+```
+
+| Function | Returns |
+|----------|---------|
+| `Props(model)` | `map[string]any` of the model's properties |
+| `PropsPattern(model, prefix, keys...)` | A map literal such as `{id: $u_id}` and the parameters it uses. Parameters are named `<prefix>_<property>`. With no `keys`, every property is included, in field order. With `keys`, only those properties, in that order |
+| `MergeParams(maps...)` | One map combining all of them. Later maps win on duplicate keys |
+
+Which fields become properties:
+
+- The key is the `json` tag name. A field is skipped when it has no `json` tag, has `json:"-"`, has a `db` tag (labels / relationship type), or is unexported.
+- `,omitempty` skips the field when it's empty by `encoding/json`'s rules (`false`, `0`, `""`, nil pointer, empty slice or map). `,omitzero` skips it when it's the zero value.
+- A nil pointer without `omitempty` becomes `nil`. Neo4j treats a null property as absent, so `SET n += $props` **removes** that property.
+- A non-nil pointer is dereferenced. Every other value is passed through unchanged, including named types such as `type Role string`. If Neo4j can't store a value (a nested struct, a map), the driver rejects it and the error ends up in `q.Error`.
+- Fields of embedded structs that have no `json` tag are flattened into the parent, as `encoding/json` does.
+
+`SET n += $props` writes every field that isn't skipped. A zero-valued field without `omitempty` therefore overwrites the stored value; see [Partial updates](RECOMMENDED_USAGE.md#partial-updates).
+
+Both functions **panic** if `model` isn't a struct or a non-nil pointer to one. `PropsPattern` also panics when a key isn't one of the model's properties. Both are programming errors, and the first test that runs the code will hit them.
+
 ## Stats
 
 After a successful query, `q.Stats` holds the statement type, timings (`ResultAvailableAfter`, `ResultConsumedAfter`), update counters (`NodesCreated`, `PropertiesSet`, `ConstraintsAdded`, …), and the server's `Notifications`. Call `q.Stats.Print()` to print the non-zero counters and all notifications to stdout.
@@ -245,13 +291,14 @@ if errors.As(q.Error, &neoErr) {
 }
 ```
 
-Three common client errors get a short category, and they are also logged with `slog.Warn` (attributes `category`, `code`, `err`):
+Four common client errors get a short category, and they are also logged with `slog.Warn` (attributes `category`, `code`, `err`):
 
 | Neo4j code | Error prefix |
 |------------|--------------|
 | `Neo.ClientError.Statement.SyntaxError` | `neoforge: syntax error: ` |
 | `Neo.ClientError.Schema.ConstraintValidationFailed` | `neoforge: constraints failed: ` |
 | `Neo.ClientError.Statement.ParameterMissing` | `neoforge: missing parameters (pass them in CypherQuery.Params): ` |
+| `Neo.ClientError.Statement.AccessMode` | `neoforge: write in read mode (use RunQuery or RunWriteTransaction for queries that write): ` |
 
 **Mapping errors** say which record, field, and key failed, and how to fix it. For example:
 
@@ -275,7 +322,7 @@ neoforge logs through the default `log/slog` logger, so its output follows whate
 | Level | When |
 |-------|------|
 | `Error` | `NewDriver` can't reach Neo4j at startup |
-| `Warn` | One of the three Neo4j client errors above; a Neo4j WARNING notification |
+| `Warn` | One of the four Neo4j client errors above; a Neo4j WARNING notification |
 | `Info` | `Debug: true` query output |
 | `Error`/`Warn`/`Info` | `schema.Apply` progress and problems (see below) |
 
@@ -357,7 +404,7 @@ report := schema.Apply(repo,
 )
 ```
 
-A `Contribution` groups one package's schema. Each package can export its own, and you pass them all to a single `Apply` call. `Models` are walked for tags and `SchemaObjects()`. `Objects` are used as given, so they must have a non-empty label.
+A `Contribution` groups one package's schema. Each package can export its own, and you pass them all to a single `Apply` call. `Models` are walked for tags and `SchemaObjects()`. `Objects` are used as given, so they must have a non-empty label. Prefer `Models`: an object in `Objects` isn't tied to a model, so its label and properties are typed strings that can drift from your queries (see [RECOMMENDED_USAGE.md](RECOMMENDED_USAGE.md#use-struct-tags)).
 
 `Apply` **never panics and never returns an error.** Problems are logged through `log/slog` and collected in the returned `Report`:
 

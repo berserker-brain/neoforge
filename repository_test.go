@@ -259,3 +259,35 @@ func TestRunWriteTransaction(t *testing.T) {
 	assert.Equal(t, res[1].N.Props["name"], "test")
 	assert.Equal(t, 2, commitCount)
 }
+
+// TestRunReadQuery only touches its own ReadQueryTest node, so it does not wipe the database.
+func TestRunReadQuery(t *testing.T) {
+	cleanup := neoforge.CypherQuery{Query: "MATCH (n:ReadQueryTest) DETACH DELETE n"}
+	db.RunQuery(&cleanup)
+	assert.NoError(t, cleanup.Error)
+	t.Cleanup(func() { db.RunQuery(&neoforge.CypherQuery{Query: "MATCH (n:ReadQueryTest) DETACH DELETE n"}) })
+
+	// A write through RunReadQuery is rejected by the server.
+	write := neoforge.CypherQuery{Query: "CREATE (n:ReadQueryTest {name: $name})", Params: map[string]any{"name": "blocked"}}
+	db.RunReadQuery(&write)
+	assert.ErrorContains(t, write.Error, "neoforge: write in read mode")
+	var neoErr *neo4j.Neo4jError
+	if assert.ErrorAs(t, write.Error, &neoErr) {
+		assert.Equal(t, "Neo.ClientError.Statement.AccessMode", neoErr.Code)
+	}
+
+	// A write through RunQuery succeeds, and RunReadQuery can read it back.
+	create := neoforge.CypherQuery{Query: "CREATE (n:ReadQueryTest {name: $name})", Params: map[string]any{"name": "allowed"}}
+	db.RunQuery(&create)
+	assert.NoError(t, create.Error)
+
+	var rows []struct {
+		Name string `key:"name"`
+	}
+	read := neoforge.CypherQuery{Query: "MATCH (n:ReadQueryTest) RETURN n.name AS name", Result: &rows}
+	db.RunReadQuery(&read)
+	assert.NoError(t, read.Error)
+	if assert.Len(t, rows, 1) {
+		assert.Equal(t, "allowed", rows[0].Name)
+	}
+}

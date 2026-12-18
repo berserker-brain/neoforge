@@ -16,13 +16,27 @@ type CypherRepository struct {
 	Database string
 }
 
+// RunQuery runs a single auto-commit query in write mode. Use it for queries
+// that write; use RunReadQuery for queries that only read.
 func (cr *CypherRepository) RunQuery(cypher *CypherQuery) {
+	cr.executeQuery(cypher, neo4j.ExecuteQueryWithWritersRouting())
+}
+
+// RunReadQuery runs a single auto-commit query in read mode. The server rejects
+// any write in the query, and in a cluster the query is routed to followers or
+// read replicas instead of the leader.
+func (cr *CypherRepository) RunReadQuery(cypher *CypherQuery) {
+	cr.executeQuery(cypher, neo4j.ExecuteQueryWithReadersRouting())
+}
+
+func (cr *CypherRepository) executeQuery(cypher *CypherQuery, routing neo4j.ExecuteQueryConfigurationOption) {
 	result, err := neo4j.ExecuteQuery(
 		cr.Ctx, cr.Driver,
 		cypher.Query,
 		cypher.Params,
 		neo4j.EagerResultTransformer,
 		neo4j.ExecuteQueryWithDatabase(cr.Database),
+		routing,
 	)
 
 	cr.parseNeo4jResults(result, err, cypher)
@@ -141,6 +155,8 @@ func (cr *CypherRepository) parseNeo4jError(err error) error {
 		category = "constraints failed"
 	case strings.Contains(msg, "Neo.ClientError.Statement.ParameterMissing"):
 		category = "missing parameters (pass them in CypherQuery.Params)"
+	case strings.Contains(msg, "Neo.ClientError.Statement.AccessMode"):
+		category = "write in read mode (use RunQuery or RunWriteTransaction for queries that write)"
 	default:
 		return fmt.Errorf("neoforge: %w", err)
 	}
